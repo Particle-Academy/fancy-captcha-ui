@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { act } from "react";
 import { Captcha, CAPTCHA_FIELDS, captchaData } from "../src";
 import { CHALLENGE_ID, cleanupDom, config, fakeForm, flush, input, mockChallengeFetch, mount, q, serverAccepts, until } from "./helpers";
 
@@ -158,15 +159,38 @@ describe("proof-of-work", () => {
   });
 
   it("stops working and writes nothing after unmount", async () => {
-    mockChallengeFetch([{ id: CHALLENGE_ID, difficulty: 24, expiresIn: 300, algorithm: "sha256-leading-zero-bits" }]);
+    mockChallengeFetch([{ id: CHALLENGE_ID, difficulty: 32, expiresIn: 300, algorithm: "sha256-leading-zero-bits" }]);
+    // Step the solver by hand. Left to run, every slice updates state, so act()
+    // keeps waiting until the answer is found and the unmount comes too late.
+    const realSet = globalThis.setTimeout;
+    const realClear = globalThis.clearTimeout;
+    const slices: { run: () => void; cleared: boolean }[] = [];
+    vi.stubGlobal("setTimeout", (callback: () => void, ms?: number, ...rest: unknown[]) => {
+      if (callback.name !== "slice") return realSet(callback, ms, ...rest);
+      const slice = { run: callback, cleared: false };
+      slices.push(slice);
+
+      return slice;
+    });
+    vi.stubGlobal("clearTimeout", (timer: unknown) => {
+      const slice = slices.find((entry) => entry === timer);
+      if (slice) slice.cleared = true;
+      else realClear(timer as ReturnType<typeof setTimeout>);
+    });
     const form = fakeForm(captchaData(powConfig()));
     const view = await mount(<Captcha config={powConfig()} form={form} />);
     await flush(3);
+    expect(slices).toHaveLength(1);
+    await act(async () => slices[0].run());
+    expect(slices).toHaveLength(2);
+
     await view.unmount();
     const writes = form.calls.length;
+    expect(slices[1].cleared).toBe(true);
+    slices[1].run(); // One already on its way when the page unmounts.
+    await flush(5);
 
-    await flush(20);
-
+    expect(slices).toHaveLength(2);
     expect(form.calls.length).toBe(writes);
     expect(form.data._captcha_pow).toBe("");
   });
